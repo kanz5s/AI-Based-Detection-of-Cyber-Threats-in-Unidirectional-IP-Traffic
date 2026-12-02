@@ -1,0 +1,4 @@
+TRACKER project bundle
+Includes Streamlit application, ML pipeline, synthetic demo dataset generator,
+SQLite history, exports, Bash scripts, unit tests and documentation.
+Synthetic demo records are not real network traffic.
