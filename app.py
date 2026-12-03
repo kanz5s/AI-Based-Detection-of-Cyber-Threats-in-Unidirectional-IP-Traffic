@@ -78,10 +78,14 @@ if page == "Overview":
         left,right = st.columns(2)
         with left:
             st.subheader("Prediction distribution")
-            st.plotly_chart(px.histogram(df, x="Prediction", color="Prediction"), use_container_width=True)
+            pred_counts = df["Prediction"].value_counts().reset_index()
+            pred_counts.columns = ["Prediction", "Count"]
+            st.plotly_chart(px.bar(pred_counts, x="Prediction", y="Count", color="Prediction"), use_container_width=True)
         with right:
             st.subheader("Anomaly screening")
-            st.plotly_chart(px.pie(df, names="Anomaly", hole=.45), use_container_width=True)
+            anom_counts = df["Anomaly"].value_counts().reset_index()
+            anom_counts.columns = ["Anomaly", "Count"]
+            st.plotly_chart(px.pie(anom_counts, names="Anomaly", values="Count", hole=.45), use_container_width=True)
         st.subheader("Latest results")
         st.dataframe(df.head(15), use_container_width=True)
     st.markdown("---")
@@ -97,17 +101,24 @@ elif page == "Upload & Analyze":
             st.session_state.source_name = "Built-in synthetic demonstration data"
             st.session_state.results_df = None
             st.session_state.metrics = None
+            st.session_state.export_csv_bytes = None
+            if uploaded is not None:
+                st.session_state.uploaded_file_sig = (uploaded.name, uploaded.size)
             st.success("Synthetic demo data loaded.")
     if uploaded is not None:
-        try:
-            data = pd.read_csv(uploaded, low_memory=False)
-            st.session_state.raw_df = data
-            st.session_state.source_name = uploaded.name
-            st.session_state.results_df = None
-            st.session_state.metrics = None
-            st.success(f"Loaded {len(data):,} rows from {uploaded.name}")
-        except Exception as exc:
-            st.error(f"Could not read CSV: {exc}")
+        file_sig = (uploaded.name, uploaded.size)
+        if file_sig != st.session_state.get("uploaded_file_sig"):
+            try:
+                data = pd.read_csv(uploaded, low_memory=False)
+                st.session_state.raw_df = data
+                st.session_state.source_name = uploaded.name
+                st.session_state.uploaded_file_sig = file_sig
+                st.session_state.results_df = None
+                st.session_state.metrics = None
+                st.session_state.export_csv_bytes = None
+                st.success(f"Loaded {len(data):,} rows from {uploaded.name}")
+            except Exception as exc:
+                st.error(f"Could not read CSV: {exc}")
     df = st.session_state.raw_df
     st.subheader("Dataset preview")
     st.write(f"Source: **{st.session_state.source_name}**")
@@ -134,6 +145,7 @@ elif page == "Upload & Analyze":
                 st.session_state.metrics = metrics
                 results = predict_flows(prepared, feature_names, bundle)
                 st.session_state.results_df = results
+                st.session_state.export_csv_bytes = None
                 save_analysis(st.session_state.source_name, len(results), results)
                 st.success("Analysis completed.")
             except Exception as exc:
@@ -154,10 +166,13 @@ elif page == "Threat Detection":
         classes = ["All"] + sorted(df["Prediction"].astype(str).unique().tolist())
         selected = st.selectbox("Filter prediction", classes)
         view = df if selected == "All" else df[df["Prediction"].astype(str) == selected]
-        st.dataframe(view.head(500), use_container_width=True)
-        if len(view):
-            idx = st.selectbox("Select a flow for evidence summary", view.index.tolist(), format_func=lambda x: f"Row {x} — {view.loc[x, 'Prediction']}")
-            row = view.loc[idx]
+        preview = view.head(500)
+        if len(view) > len(preview):
+            st.caption(f"Showing first {len(preview):,} of {len(view):,} matching flows.")
+        st.dataframe(preview, use_container_width=True)
+        if len(preview):
+            idx = st.selectbox("Select a flow for evidence summary", preview.index.tolist(), format_func=lambda x: f"Row {x} — {preview.loc[x, 'Prediction']}")
+            row = preview.loc[idx]
             st.subheader("Evidence summary")
             st.write(f"**Predicted category:** {row['Prediction']}")
             st.write(f"**Anomaly screening:** {row['Anomaly']}")
@@ -174,17 +189,33 @@ elif page == "Flow Explorer":
         st.warning("Run an analysis first from Upload & Analyze.")
     else:
         q = st.text_input("Search source IP, destination IP, protocol or prediction")
-        filtered = df.copy()
+        filtered = df
         if q:
-            mask = filtered.astype(str).apply(lambda col: col.str.contains(q, case=False, na=False)).any(axis=1)
-            filtered = filtered[mask]
-        if "Protocol" in filtered:
-            protocols = ["All"] + sorted(filtered["Protocol"].astype(str).unique().tolist())
+            search_cols = [
+                c for c in [
+                    "source_ip", "destination_ip", "protocol", "Protocol",
+                    "Prediction", "Anomaly", "source_port", "destination_port",
+                ]
+                if c in filtered.columns
+            ]
+            if not search_cols:
+                search_cols = [c for c in filtered.columns if not pd.api.types.is_numeric_dtype(filtered[c])]
+            if search_cols:
+                mask = pd.Series(False, index=filtered.index)
+                for col in search_cols:
+                    mask |= filtered[col].astype(str).str.contains(q, case=False, na=False, regex=False)
+                filtered = filtered[mask]
+        proto_col = "protocol" if "protocol" in filtered.columns else ("Protocol" if "Protocol" in filtered.columns else None)
+        if proto_col:
+            protocols = ["All"] + sorted(filtered[proto_col].astype(str).unique().tolist())
             p = st.selectbox("Protocol", protocols)
             if p != "All":
-                filtered = filtered[filtered["Protocol"].astype(str) == p]
+                filtered = filtered[filtered[proto_col].astype(str) == p]
         st.write(f"{len(filtered):,} matching flows")
-        st.dataframe(filtered, use_container_width=True, height=480)
+        explorer_view = filtered.head(1000)
+        if len(filtered) > len(explorer_view):
+            st.caption(f"Displaying first {len(explorer_view):,} rows for UI responsiveness.")
+        st.dataframe(explorer_view, use_container_width=True, height=480)
 
 elif page == "Model Performance":
     header("Model Performance", "Evaluate supervised classification and review the anomaly screening model.")
@@ -218,7 +249,19 @@ elif page == "Reports & History":
     header("Reports & History", "Export analysis results and view saved analysis summaries.")
     df = st.session_state.results_df
     if df is not None:
-        st.download_button("Download predictions CSV", df.to_csv(index=False).encode("utf-8"), "tracker_predictions.csv", "text/csv", use_container_width=True)
+        if len(df) <= 50_000:
+            csv_bytes = st.session_state.get("export_csv_bytes")
+            if csv_bytes is None:
+                csv_bytes = df.to_csv(index=False).encode("utf-8")
+                st.session_state.export_csv_bytes = csv_bytes
+            st.download_button("Download predictions CSV", csv_bytes, "tracker_predictions.csv", "text/csv", use_container_width=True)
+        else:
+            if st.session_state.get("export_csv_bytes") is None:
+                if st.button(f"Prepare predictions CSV ({len(df):,} rows)", use_container_width=True):
+                    with st.spinner("Encoding CSV export..."):
+                        st.session_state.export_csv_bytes = df.to_csv(index=False).encode("utf-8")
+            if st.session_state.get("export_csv_bytes") is not None:
+                st.download_button("Download predictions CSV", st.session_state.export_csv_bytes, "tracker_predictions.csv", "text/csv", use_container_width=True)
         report = build_report(st.session_state.source_name, df, st.session_state.metrics)
         st.download_button("Download analysis summary (JSON)", json_bytes(report), "tracker_report.json", "application/json", use_container_width=True)
     st.subheader("Recent analysis history")
